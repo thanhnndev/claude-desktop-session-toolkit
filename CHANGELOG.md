@@ -2,6 +2,11 @@
 
 Changes to Claude Desktop Session Sync for Linux, newest first. Dates use Asia/Saigon. The tool targets local sessions created in the **Claude Desktop Code tab** on the same machine and Linux user.
 
+## [0.6.3] — 2026-12-17
+
+- Stream sync backup manifests one action at a time so sync and undo can handle manifests larger than 100 MiB without splitting by account.
+- Keep undo compatible with 0.6.2 backups. Individual file checks, checksums and conflict checks still apply.
+
 ## [0.6.2] — 2026-11-27
 
 - Prefer the longest verified Desktop transcript when it contains each shorter copy byte for byte. Keep reporting a conflict when histories diverge.

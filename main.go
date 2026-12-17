@@ -24,7 +24,7 @@ import (
 	"time"
 )
 
-const version = "0.6.2"
+const version = "0.6.3"
 
 var guard = processGuard
 
@@ -151,7 +151,7 @@ func safe(r *os.Root, p string, missing bool) error {
 	}
 	return nil
 }
-func read(r *os.Root, p string, limit int64) ([]byte, error) {
+func openRegular(r *os.Root, p string) (*os.File, error) {
 	if e := safe(r, p, false); e != nil {
 		return nil, e
 	}
@@ -166,12 +166,28 @@ func read(r *os.Root, p string, limit int64) ([]byte, error) {
 	if e != nil {
 		return nil, e
 	}
+	i, e := f.Stat()
+	if e != nil {
+		f.Close()
+		return nil, e
+	}
+	if !i.Mode().IsRegular() {
+		f.Close()
+		return nil, fmt.Errorf("non-regular file: %s", p)
+	}
+	return f, nil
+}
+func read(r *os.Root, p string, limit int64) ([]byte, error) {
+	f, e := openRegular(r, p)
+	if e != nil {
+		return nil, e
+	}
 	defer f.Close()
 	i, e := f.Stat()
 	if e != nil {
 		return nil, e
 	}
-	if !i.Mode().IsRegular() || i.Size() > limit {
+	if i.Size() > limit {
 		return nil, fmt.Errorf("non-regular or oversized file: %s", p)
 	}
 	b, e := io.ReadAll(io.LimitReader(f, limit+1))
@@ -957,6 +973,9 @@ func discover(explicit string) (string, error) {
 	panic("unreachable")
 }
 func add(r *os.Root, path string, b []byte) error {
+	return addStream(r, path, func(w io.Writer) error { _, err := w.Write(b); return err })
+}
+func addStream(r *os.Root, path string, write func(io.Writer) error) error {
 	if e := safe(r, path, true); e != nil {
 		return e
 	}
@@ -967,7 +986,7 @@ func add(r *os.Root, path string, b []byte) error {
 		return e
 	}
 	defer r.Remove(tmp)
-	if _, e = f.Write(b); e != nil {
+	if e = write(f); e != nil {
 		f.Close()
 		return e
 	}

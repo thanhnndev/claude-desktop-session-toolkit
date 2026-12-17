@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -665,5 +666,65 @@ func TestChatForkKeepsProvenanceAfterCopy(t *testing.T) {
 	target := filepath.Join(f.data, "claude-code-sessions", f.b, filepath.Base(f.record))
 	if object(t, target)["forkedFromSessionId"] != "local_"+parentInternal {
 		t.Fatal("chat lost parent reference")
+	}
+}
+func TestLargeSyncJournal(t *testing.T) {
+	if testing.Short() {
+		t.Skip("large journal integration test")
+	}
+	noProcesses(t)
+	f := setup(t)
+	m := object(t, f.record)
+	m["padding"] = strings.Repeat("x", 4<<20)
+	save(t, f.record, m)
+	for i := 1; i <= 19; i++ {
+		p := filepath.Join(f.data, "claude-code-sessions", accountB, fmt.Sprintf("cccccccc-cccc-4ccc-8ccc-%012d", i))
+		if err := os.MkdirAll(p, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	id, err := apply(plan(t, f, "all"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := os.Stat(filepath.Join(f.data, backupDir, id, "manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Size() <= 100<<20 {
+		t.Fatalf("journal too small: %d", st.Size())
+	}
+	for _, write := range []bool{false, true} {
+		paths, err := undo(f.data, id, write)
+		if err != nil || len(paths) != 20 {
+			t.Fatalf("undo: %d paths, %v", len(paths), err)
+		}
+	}
+	if len(plan(t, f, "all").Actions) != 20 {
+		t.Fatal("undo did not restore original state")
+	}
+}
+
+func TestUndoPreviousReleaseManifest(t *testing.T) {
+	noProcesses(t)
+	f := setup(t)
+	id, err := apply(plan(t, f, "all"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(f.data, backupDir, id, "manifest.json")
+	m := object(t, path)
+	m["version"] = "0.6.2"
+	b, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	put(t, path, append(b, 'x'))
+	if _, err = undo(f.data, id, true); err == nil {
+		t.Fatal("accepted trailing data")
+	}
+	put(t, path, b)
+	if paths, err := undo(f.data, id, true); err != nil || len(paths) != 1 {
+		t.Fatalf("legacy undo: %d paths, %v", len(paths), err)
 	}
 }

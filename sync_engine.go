@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -253,18 +254,7 @@ func apply(rep Report) (string, error) {
 	if e = r.Mkdir(dir, 0700); e != nil {
 		return "", e
 	}
-	j := Journal{Version: version, Created: time.Now().UTC().Format(time.RFC3339), Actions: []StoredAction{}}
-	for _, a := range rep.Actions {
-		j.Actions = append(j.Actions, StoredAction{Kind: a.Kind, Source: a.Source, Target: a.Target, SHA256: a.SHA256, Payload: []byte(a.Payload), Before: a.Before, BeforeSHA256: a.BeforeSHA256, ModifiedNS: a.ModifiedNS, BeforeModifiedNS: a.BeforeModifiedNS})
-	}
-	b, e := json.MarshalIndent(j, "", "  ")
-	if e != nil {
-		return id, e
-	}
-	if len(b) > 100*1024*1024 {
-		return id, errors.New("backup manifest exceeds 100 MiB; limit the operation with --from/--to")
-	}
-	if e = add(r, filepath.Join(dir, "manifest.json"), b); e != nil {
+	if e = addStream(r, filepath.Join(dir, "manifest.json"), func(w io.Writer) error { return writeJournal(w, rep.Actions) }); e != nil {
 		return id, e
 	}
 	if e = durableDir(r, backupDir); e != nil {
@@ -367,25 +357,23 @@ func undo(data, id string, write bool) ([]string, error) {
 		defer lock.Close()
 	}
 	dir := filepath.Join(backupDir, id)
-	b, e := read(r, filepath.Join(dir, "manifest.json"), 100*1024*1024)
+	f, e := openRegular(r, filepath.Join(dir, "manifest.json"))
 	if e != nil {
 		return nil, e
 	}
-	var j Journal
-	if e = decode(b, &j); e != nil {
+	j, e := readJournal(f)
+	f.Close()
+	if e != nil {
 		return nil, e
 	}
 	switch j.Version {
-	case "0.1.0", "0.1.1", "0.2.0", "0.3.0", "0.3.1", "0.3.2", "0.4.0", "0.4.1", "0.6.1", version:
+	case "0.1.0", "0.1.1", "0.2.0", "0.3.0", "0.3.1", "0.3.2", "0.4.0", "0.4.1", "0.6.1", "0.6.2", version:
 	default:
 		return nil, errors.New("unsupported manifest version")
 	}
 	pending := []StoredAction{}
 	paths := []string{}
 	for _, a := range j.Actions {
-		if e = validJournalAction(a); e != nil {
-			return nil, e
-		}
 		cur, exists, e := snapshot(r, a.Target)
 		if e != nil {
 			return nil, e
@@ -463,4 +451,91 @@ func undo(data, id string, write bool) ([]string, error) {
 		}
 	}
 	return paths, nil
+}
+
+// Keep the existing JSON format while encoding one action at a time.
+func writeJournal(w io.Writer, actions []Action) error {
+	if _, err := fmt.Fprintf(w, "{\"version\":%q,\"created\":%q,\"actions\":[", version, time.Now().UTC().Format(time.RFC3339)); err != nil {
+		return err
+	}
+	enc := json.NewEncoder(w)
+	for i, a := range actions {
+		if i > 0 {
+			if _, err := io.WriteString(w, ","); err != nil {
+				return err
+			}
+		}
+		if err := enc.Encode(StoredAction{Kind: a.Kind, Source: a.Source, Target: a.Target, SHA256: a.SHA256, Payload: a.Payload, Before: a.Before, BeforeSHA256: a.BeforeSHA256, ModifiedNS: a.ModifiedNS, BeforeModifiedNS: a.BeforeModifiedNS}); err != nil {
+			return err
+		}
+	}
+	_, err := io.WriteString(w, "]}")
+	return err
+}
+
+// Validate every action before undo. Only the previous bytes are needed later.
+func readJournal(r io.Reader) (j Journal, err error) {
+	d := json.NewDecoder(r)
+	expect := func(ch json.Delim) error {
+		tok, e := d.Token()
+		if e != nil {
+			return e
+		}
+		if tok != ch {
+			return fmt.Errorf("expected %c in manifest", ch)
+		}
+		return nil
+	}
+	if err = expect('{'); err != nil {
+		return
+	}
+	seen := map[string]bool{}
+	for d.More() {
+		key, e := d.Token()
+		if e != nil {
+			return j, e
+		}
+		name, ok := key.(string)
+		if !ok || seen[name] {
+			return j, errors.New("invalid or duplicate manifest key")
+		}
+		seen[name] = true
+		switch name {
+		case "version":
+			err = d.Decode(&j.Version)
+		case "created":
+			err = d.Decode(&j.Created)
+		case "actions":
+			if err = expect('['); err != nil {
+				return
+			}
+			for d.More() {
+				var a StoredAction
+				if err = d.Decode(&a); err != nil {
+					return
+				}
+				if err = validJournalAction(a); err != nil {
+					return
+				}
+				a.Payload = nil
+				j.Actions = append(j.Actions, a)
+			}
+			err = expect(']')
+		default:
+			return j, errors.New("unknown manifest key")
+		}
+		if err != nil {
+			return
+		}
+	}
+	if err = expect('}'); err != nil {
+		return
+	}
+	if !seen["actions"] {
+		return j, errors.New("missing manifest actions")
+	}
+	if _, e := d.Token(); e != io.EOF {
+		return j, errors.New("trailing JSON data")
+	}
+	return j, nil
 }
